@@ -1,0 +1,85 @@
+name: taskqueue
+
+x-app-env: &app-env
+  REDIS_URL: redis://redis:6379/0
+  EXPORT_DIR: /data/exports
+  API_KEY: ${API_KEY:-}
+  # Caps shared by all workers, e.g. to protect a mail server.
+  QUEUE_LIMITS: ${QUEUE_LIMITS:-emails=10,exports=2}
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    # AOF persists jobs across restarts; noeviction means jobs are never silently dropped.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: taskqueue-app:latest
+    environment: *app-env
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    volumes: [exports:/data/exports]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    image: taskqueue-app:latest # built by the api service
+    pull_policy: never
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *app-env
+      WORKER_QUEUES: emails,exports,default
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+      MAIL_FROM: ${MAIL_FROM:-noreply@example.com}
+    volumes: [exports:/data/exports]
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    deploy:
+      replicas: 2
+    stop_grace_period: 30s # longer than SHUTDOWN_GRACE (20s)
+    restart: unless-stopped
+
+  # Catches outgoing mail locally so you can read it at http://localhost:8025
+  mailpit:
+    image: axllent/mailpit:v1.32
+    ports: ["127.0.0.1:${MAILPIT_PORT:-8025}:8025"]
+    restart: unless-stopped
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment:
+      TEST_REDIS_URL: redis://redis:6379/15
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:
+  exports:
